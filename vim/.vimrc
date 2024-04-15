@@ -19,10 +19,10 @@ set t_Co=256
 set background=light
 set ruler
 let g:gruvbox_italic=1
-colorscheme gruvbox
 "let g:solarized_termcolors=256
 syntax enable
 hi Normal ctermbg=None
+colorscheme Monokai
 
 " Files related stuff
 set ff=unix
