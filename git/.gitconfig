@@ -5,7 +5,7 @@
   a            = add -p
   bi           = bisect
   st           = status -s
-  c            = cherry-pick
+  cp           = cherry-pick
   ci           = commit
   cn           = cherry-pick -n
   co           = checkout
