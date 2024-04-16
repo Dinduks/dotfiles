@@ -67,9 +67,6 @@ map <F7> gT
 map <F8> gt
 map <F9> :w !xclip -selection clipboard<CR><CR>
 map <LEADER>n :NERDTreeToggle<CR>
-map <S-W> <Plug>CamelCaseMotion_w
-map <S-B> <Plug>CamelCaseMotion_b
-map <S-E> <Plug>CamelCaseMotion_e
 inoremap jj <ESC>
 nnoremap <C-J> <C-W><C-J>
 nnoremap <C-K> <C-W><C-K>
