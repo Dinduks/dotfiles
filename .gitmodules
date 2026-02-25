@@ -46,9 +46,9 @@
 [submodule ".vim/bundle/molokai.vim"]
 	path = vim/.vim/bundle/molokai.vim
 	url = https://github.com/mrtazz/molokai.vim.git
-[submodule ".vim/bundle/syntastic"]
-	path = vim/.vim/bundle/syntastic
-	url = git@github.com:scrooloose/syntastic
+[submodule ".vim/bundle/ale"]
+	path = vim/.vim/bundle/ale
+	url = https://github.com/dense-analysis/ale.git
 [submodule ".vim/bundle/vim-less"]
 	path = vim/.vim/bundle/vim-less
 	url = https://github.com/groenewege/vim-less.git
