@@ -3,7 +3,7 @@
 require 'json'
 require 'open-uri'
 
-geoip   = JSON.parse(open('http://ip-api.com/json').read)
+geoip   = JSON.parse(URI.open('http://ip-api.com/json').read)
 
 ip      = geoip["query"]
 city    = geoip["city"]
