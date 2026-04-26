@@ -110,3 +110,7 @@ function! FutureShock()
   silent! %s/\%u00a0/ /
   silent! %s/\s\+$//
 endfunction
+
+let g:netrw_scp_cmd = "scp -O"
+let g:netrw_silent = 1
+
