@@ -1,0 +1,502 @@
+#!/bin/bash
+# disk-cleanup: frees disk space on a Mac used for development. macOS only.
+#
+#   disk-cleanup                    dry run: shows what it would do, changes nothing
+#   disk-cleanup --apply            does it
+#   disk-cleanup --no-claude        skip the Claude check of old git worktrees
+#   disk-cleanup --install [HH:MM]  run it with --apply every day (default 12:00), via launchd
+#   disk-cleanup --uninstall        stop the daily run
+#
+# What it does:
+# - Deletes rebuildable files: npm/pnpm/Homebrew/Go/CocoaPods/TypeScript caches over a size
+#   limit, app update downloads older than a week, old Xcode build caches and iPhone debug
+#   symbols, simulators you didn't list in KEEP_SIMULATORS, old Codex server versions, and
+#   packages/build output (node_modules, .next, .nuxt, Rust target, ...) in projects under
+#   WORKSPACE untouched for IDLE_DAYS. Build folders are only deleted if git ignores them.
+# - Moves to the Trash: git worktrees under WORKSPACE untouched for IDLE_DAYS with no
+#   uncommitted changes, which Claude (the `claude` CLI, if installed) confirms are safe:
+#   every commit merged or pushed, PR merged or closed. Worktrees used by an open Claude
+#   desktop-app session are kept. Also Beeper's unused old media folder.
+# - Alerts you (log + notification) about what it won't touch: browsers re-downloading
+#   Chrome's on-device AI model, Claude's VM growing, Spotify's cache, orphaned worktrees.
+#
+# Settings: override any variable in the "settings" section below in
+# ~/.config/disk-cleanup.conf (a bash file), for example:
+#   WORKSPACE="$HOME/code"
+#   KEEP_SIMULATORS="iPhone 17 Pro|iPhone 17 Pro Max"
+#
+# Log: ~/Library/Logs/disk-cleanup/<date>.log
+
+set -uo pipefail
+
+SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+LABEL="local.disk-cleanup"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+
+usage() { sed -n '2,/^# Log:/p' "$SELF" | sed 's/^# \{0,1\}//'; }
+
+install_schedule() {
+  local time="${1:-12:00}" hour minute
+  hour=$((10#${time%%:*})); minute=$((10#${time##*:}))
+  mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs/disk-cleanup"
+  launchctl bootout "gui/$UID/$LABEL" 2>/dev/null
+  cat > "$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key>
+  <array><string>/bin/bash</string><string>$SELF</string><string>--apply</string></array>
+  <key>StartCalendarInterval</key>
+  <dict><key>Hour</key><integer>$hour</integer><key>Minute</key><integer>$minute</integer></dict>
+  <key>StandardOutPath</key><string>$HOME/Library/Logs/disk-cleanup/launchd.log</string>
+  <key>StandardErrorPath</key><string>$HOME/Library/Logs/disk-cleanup/launchd.log</string>
+  <key>LowPriorityIO</key><true/>
+  <key>Nice</key><integer>10</integer>
+</dict>
+</plist>
+EOF
+  launchctl bootstrap "gui/$UID" "$PLIST" && \
+    printf 'Installed: runs every day at %02d:%02d (on wake if the Mac was asleep).\nRun it now: launchctl kickstart gui/%s/%s\n' "$hour" "$minute" "$UID" "$LABEL"
+}
+
+uninstall_schedule() {
+  launchctl bootout "gui/$UID/$LABEL" 2>/dev/null
+  rm -f "$PLIST"
+  echo "Uninstalled: the daily run is stopped."
+}
+
+APPLY=0
+USE_CLAUDE=1
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --apply) APPLY=1 ;;
+    --no-claude) USE_CLAUDE=0 ;;
+    --install) shift; install_schedule "${1:-}"; exit ;;
+    --uninstall) uninstall_schedule; exit ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1 (see --help)" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+# ---------- settings ----------
+WORKSPACE="$HOME/workspace"       # where your projects and git worktrees live
+IDLE_DAYS=21                      # projects untouched this long lose their packages; worktrees become candidates
+KEEP_SIMULATORS=""                # regex of simulator names to keep, e.g. "iPhone 17 Pro|iPhone 17 Pro Max"; empty = delete none
+UPDATE_DOWNLOAD_DAYS=7
+DERIVED_DATA_DAYS=14
+CLAUDE_MODEL="sonnet"
+SPOTIFY_LIMIT_MB=500
+SPOTIFY_REMIND_EVERY_DAYS=30
+BROWSER_AI_MODEL_LIMIT_MB=100
+CLAUDE_VM_LIMIT_MB=2048
+
+CONFIG="${DISK_CLEANUP_CONFIG:-$HOME/.config/disk-cleanup.conf}"
+# shellcheck source=/dev/null
+[ -f "$CONFIG" ] && . "$CONFIG"
+
+WORKSPACE="${WORKSPACE%/}"
+SPOTIFY_LIMIT_KB=$((SPOTIFY_LIMIT_MB * 1024))
+BROWSER_AI_MODEL_LIMIT_KB=$((BROWSER_AI_MODEL_LIMIT_MB * 1024))
+CLAUDE_VM_LIMIT_KB=$((CLAUDE_VM_LIMIT_MB * 1024))
+
+STATE_DIR="$HOME/Library/Application Support/disk-cleanup"
+LOG_DIR="$HOME/Library/Logs/disk-cleanup"
+SESSIONS_DIR="$HOME/Library/Application Support/Claude/claude-code-sessions"
+
+# Nothing outside these folders is ever deleted or trashed.
+ALLOWED_ROOTS=(
+  "$HOME/Library/Caches/"
+  "$HOME/.npm/"
+  "$WORKSPACE/"
+  "$HOME/Library/Developer/Xcode/"
+  "$HOME/.codex/packages/"
+  "$HOME/Library/Application Support/BeeperTexts/"
+)
+
+# launchd starts jobs with a bare PATH.
+NODE_BIN=$(ls -d "$HOME"/.nvm/versions/node/*/bin 2>/dev/null | sort -V | tail -1)
+export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$HOME/Library/pnpm:${NODE_BIN:+$NODE_BIN:}/usr/bin:/bin:/usr/sbin:/sbin"
+
+mkdir -p "$STATE_DIR" "$LOG_DIR"
+LOG="$LOG_DIR/$(date +%F).log"
+exec > >(tee -a "$LOG") 2>&1
+
+LOCK="$STATE_DIR/run.pid"
+if [ -f "$LOCK" ] && kill -0 "$(cat "$LOCK")" 2>/dev/null; then
+  echo "Another run is in progress (process $(cat "$LOCK")). Stopping."
+  exit 1
+fi
+echo $$ > "$LOCK"
+TMP=$(mktemp -d)
+trap 'rm -f "$LOCK"; rm -rf "$TMP"' EXIT
+
+# ---------- helpers ----------
+FREED_KB=0
+TRASHED_KB=0
+ALERTS=""
+
+kb() { if [ -e "$1" ]; then du -sk "$1" 2>/dev/null | awk '{print $1}'; else echo 0; fi; }
+human() { awk -v k="$1" 'BEGIN { if (k >= 1048576) printf "%.1f GB", k/1048576; else if (k >= 1024) printf "%.0f MB", k/1024; else printf "%d KB", k }'; }
+free_kb() { df -k "$HOME" | awk 'NR==2 {print $4}'; }
+log() { echo "$*"; }
+section() { echo; echo "== $* =="; }
+alert() { ALERTS="${ALERTS}- $*"$'\n'; log "ALERT: $*"; }
+verb() { if [ $APPLY -eq 1 ]; then echo "$1"; else echo "would $2"; fi; }
+
+is_safe() {
+  local p="$1" root
+  case "$p" in ""|*/../*|*/..) return 1 ;; esac
+  for root in "${ALLOWED_ROOTS[@]}"; do
+    case "$p" in "$root"?*) return 0 ;; esac
+  done
+  return 1
+}
+
+delete_path() { # path, reason
+  local p="$1" size
+  if ! is_safe "$p"; then log "REFUSED (outside the allowed folders): $p"; return; fi
+  [ -e "$p" ] || return
+  size=$(kb "$p")
+  log "$(verb deleted delete) $(human "$size"): $p ($2)"
+  if [ $APPLY -eq 1 ]; then rm -rf -- "$p" && FREED_KB=$((FREED_KB + size)); fi
+}
+
+trash_path() { # path, reason
+  local p="$1" size
+  if ! is_safe "$p"; then log "REFUSED (outside the allowed folders): $p"; return; fi
+  [ -e "$p" ] || return
+  size=$(kb "$p")
+  log "$(verb "moved to Trash" "move to Trash") $(human "$size"): $p ($2)"
+  if [ $APPLY -eq 1 ]; then /usr/bin/trash "$p" && TRASHED_KB=$((TRASHED_KB + size)); fi
+}
+
+shrink() { # label, folder to measure, command...
+  local label="$1" dir="$2" before after
+  shift 2
+  before=$(kb "$dir")
+  if [ $APPLY -eq 1 ]; then
+    "$@" >>"$LOG" 2>&1 || log "$label: command failed: $*"
+    after=$(kb "$dir")
+    FREED_KB=$((FREED_KB + before - after))
+    log "$label: freed $(human $((before - after)))"
+  else
+    log "$label: would run '$*' (folder is $(human "$before") now)"
+  fi
+}
+
+over() { [ "$(kb "$1")" -gt "$2" ]; } # path, limit in KB
+
+IDLE_REF="$TMP/idle-ref"
+touch -t "$(date -v-${IDLE_DAYS}d +%Y%m%d%H%M)" "$IDLE_REF"
+IDLE_EPOCH=$(date -v-${IDLE_DAYS}d +%s)
+
+# True when no file was edited and nothing committed in the last IDLE_DAYS.
+is_idle() {
+  local dir="$1" hit last
+  hit=$(find "$dir" \( -name node_modules -o -name .git -o -name .next -o -name .nuxt -o -name .turbo \
+        -o -name .output -o -name .svelte-kit -o -name .expo -o -name target -o -name dist -o -name build \
+        -o -name Pods -o -name DerivedData \) -prune -o -type f -newer "$IDLE_REF" -print -quit 2>/dev/null)
+  [ -z "$hit" ] || return 1
+  last=$(git -C "$dir" log -1 --format=%ct 2>/dev/null || echo 0)
+  [ "${last:-0}" -lt "$IDLE_EPOCH" ]
+}
+
+FREE_BEFORE=$(free_kb)
+echo "Disk cleanup $(date '+%F %T') — $([ $APPLY -eq 1 ] && echo APPLY || echo 'DRY RUN, nothing is changed')"
+echo "Free space: $(human "$FREE_BEFORE")"
+
+# ---------- package manager and tool caches ----------
+section "npm"
+if over "$HOME/.npm/_cacache" $((3 * 1048576)); then
+  shrink "npm download cache" "$HOME/.npm/_cacache" npm cache clean --force
+else
+  log "npm download cache is under 3 GB, left alone"
+fi
+if over "$HOME/.npm/_npx" 1048576; then delete_path "$HOME/.npm/_npx" "npx tool cache over 1 GB"; fi
+
+section "pnpm"
+# Each pnpm major version keeps its own store (pnpm 8 and 9 use v3), and only that
+# version can prune it, so each one is pruned with the matching pnpm.
+if command -v pnpm >/dev/null; then
+  PNPM_ROOT=$(dirname "$(pnpm store path 2>/dev/null)")
+  for s in "$PNPM_ROOT"/v*; do
+    [ -d "$s" ] || continue
+    case "${s##*/}" in
+      v3) ver=9 ;;
+      v*) ver=${s##*/v} ;;
+    esac
+    shrink "pnpm $ver store (packages no project uses)" "$s" npx -y "pnpm@$ver" store prune --store-dir "$PNPM_ROOT"
+  done
+fi
+if over "$HOME/Library/Caches/pnpm" $((2 * 1048576)); then delete_path "$HOME/Library/Caches/pnpm" "pnpm cache over 2 GB"; fi
+
+section "Homebrew"
+command -v brew >/dev/null && shrink "Homebrew downloads and old versions" "$(brew --cache)" brew cleanup --prune=all -s
+
+section "Go, CocoaPods, TypeScript"
+if command -v go >/dev/null; then
+  GOCACHE_DIR=$(go env GOCACHE)
+  if over "$GOCACHE_DIR" $((2 * 1048576)); then shrink "Go build cache" "$GOCACHE_DIR" go clean -cache; else log "Go build cache is under 2 GB, left alone"; fi
+fi
+if over "$HOME/Library/Caches/CocoaPods" 1048576; then delete_path "$HOME/Library/Caches/CocoaPods" "CocoaPods cache over 1 GB"; fi
+if over "$HOME/Library/Caches/typescript" $((500 * 1024)); then delete_path "$HOME/Library/Caches/typescript" "TypeScript cache over 500 MB"; fi
+
+# ---------- app update downloads ----------
+# Electron apps save updates in <app>-updater/ or <id>.ShipIt/ in ~/Library/Caches.
+section "Leftover app update downloads (older than $UPDATE_DOWNLOAD_DAYS days)"
+for d in "$HOME/Library/Caches/"*-updater "$HOME/Library/Caches/"*.ShipIt; do
+  [ -d "$d" ] || continue
+  while IFS= read -r -d '' f; do
+    delete_path "$f" "update download"
+  done < <(find "$d" -type f -mtime +"$UPDATE_DOWNLOAD_DAYS" -size +1M -print0 2>/dev/null)
+done
+
+# ---------- Codex ----------
+section "Codex"
+CODEX_PKG="$HOME/.codex/packages/app-server-daemon"
+CODEX_CURRENT=$(readlink "$CODEX_PKG/current" 2>/dev/null || true)
+if [ -n "$CODEX_CURRENT" ] && [ -d "$CODEX_CURRENT" ]; then
+  for r in "$CODEX_PKG/releases/"*; do
+    [ -d "$r" ] && [ "$r" != "$CODEX_CURRENT" ] && delete_path "$r" "old Codex server version, current is ${CODEX_CURRENT##*/}"
+  done
+  log "Keeping the current Codex server version, ${CODEX_CURRENT##*/}"
+else
+  log "No current Codex version found, left alone"
+fi
+
+# ---------- Xcode ----------
+section "Xcode"
+if xcrun simctl help >/dev/null 2>&1; then
+  if [ $APPLY -eq 1 ]; then xcrun simctl delete unavailable && log "deleted simulators for iOS versions that are no longer installed"
+  else log "would delete simulators for iOS versions that are no longer installed"; fi
+
+  if [ -n "$KEEP_SIMULATORS" ]; then
+    while IFS=$'\t' read -r udid name; do
+      size=$(kb "$HOME/Library/Developer/CoreSimulator/Devices/$udid")
+      log "$(verb deleted delete) simulator '$name' ($(human "$size"))"
+      if [ $APPLY -eq 1 ]; then xcrun simctl delete "$udid" && FREED_KB=$((FREED_KB + size)); fi
+    done < <(xcrun simctl list devices -j | jq -r --arg keep "$KEEP_SIMULATORS" \
+             '.devices[][] | select(.state == "Shutdown") | select(.name | test("^(" + $keep + ")$") | not) | "\(.udid)\t\(.name)"')
+  else
+    log "KEEP_SIMULATORS is empty, so no other simulator is deleted"
+  fi
+
+  # iPhone debug symbols: keep the newest iOS version per phone model.
+  DS="$HOME/Library/Developer/Xcode/iOS DeviceSupport"
+  if [ -d "$DS" ]; then
+    for d in "$DS"/*; do
+      [ -d "$d" ] || continue
+      n=${d##*/}
+      printf '%s\t%s\t%s\n' "${n%% *}" "$(echo "$n" | awk '{print $2}')" "$n"
+    done | sort -t$'\t' -k1,1 -k2,2V > "$TMP/devicesupport"
+    while IFS=$'\t' read -r model version name; do
+      delete_path "$DS/$name" "older iPhone debug symbols for $model"
+    done < <(awk -F'\t' 'prev == $1 { print line } { prev = $1; line = $0 }' "$TMP/devicesupport")
+  fi
+
+  DD="$HOME/Library/Developer/Xcode/DerivedData"
+  touch -t "$(date -v-${DERIVED_DATA_DAYS}d +%Y%m%d%H%M)" "$TMP/dd-ref"
+  for d in "$DD"/*; do
+    [ -d "$d" ] || continue
+    if [ -z "$(find "$d" -type f -newer "$TMP/dd-ref" -print -quit 2>/dev/null)" ]; then
+      delete_path "$d" "Xcode build cache unused for $DERIVED_DATA_DAYS days"
+    fi
+  done
+else
+  log "Xcode command-line tools not available, skipped"
+fi
+
+# ---------- Beeper ----------
+section "Beeper"
+BEEPER="$HOME/Library/Application Support/BeeperTexts"
+trash_path "$BEEPER/media/__old" "Beeper's old media folder, which Beeper no longer uses"
+delete_path "$BEEPER/dumps" "Beeper's old log snapshots"
+
+# ---------- projects and worktrees in ~/workspace ----------
+WCS="$TMP/working-copies"
+: > "$WCS"
+for repo in "$WORKSPACE"/*/; do
+  repo=${repo%/}
+  [ -d "$repo/.git" ] || continue
+  git -C "$repo" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p' >> "$WCS"
+done
+sort -u "$WCS" -o "$WCS"
+
+# The working copy a path belongs to: the deepest one containing it.
+owner_of() {
+  local p="$1" best="" wc
+  while IFS= read -r wc; do
+    case "$p/" in "$wc"/*) [ ${#wc} -gt ${#best} ] && best="$wc" ;; esac
+  done < "$WCS"
+  echo "$best"
+}
+
+section "Packages and build output in projects untouched for $IDLE_DAYS days"
+IDLE_WCS="$TMP/idle"
+: > "$IDLE_WCS"
+while IFS= read -r wc; do
+  [ -d "$wc" ] || continue
+  is_idle "$wc" || continue
+  echo "$wc" >> "$IDLE_WCS"
+  while IFS= read -r -d '' p; do
+    [ "$(owner_of "$p")" = "$wc" ] || continue          # belongs to a nested worktree
+    case "${p##*/}" in
+      target) [ -f "${p%/*}/Cargo.toml" ] || continue ;; # only Rust build output
+    esac
+    git -C "$wc" check-ignore -q "$p" 2>/dev/null || continue   # only folders git ignores
+    [ "$(kb "$p")" -ge 1024 ] || continue                       # not worth logging under 1 MB
+    delete_path "$p" "rebuild with pnpm install / npm install / cargo build"
+  done < <(find "$wc" \( -name .git -o -name Pods \) -prune -o -type d \( -name node_modules -o -name .next \
+           -o -name .nuxt -o -name .turbo -o -name .svelte-kit -o -name .output -o -name .expo -o -name target \) \
+           -prune -print0 2>/dev/null)
+done < "$WCS"
+
+section "Old worktrees"
+OPEN_PATHS="$TMP/open-session-paths"
+find "$SESSIONS_DIR" -name 'local_*.json' -print0 2>/dev/null \
+  | xargs -0 jq -r 'select(.isArchived != true) | .cwd, (.worktreePath // empty)' 2>/dev/null \
+  | sort -u > "$OPEN_PATHS"
+
+used_by_open_session() {
+  local wt="$1" p
+  while IFS= read -r p; do
+    case "$p/" in "$wt"/*) return 0 ;; esac
+  done < "$OPEN_PATHS"
+  return 1
+}
+
+CANDIDATES="$TMP/candidates.jsonl"
+: > "$CANDIDATES"
+while IFS= read -r wt; do
+  [ -f "$wt/.git" ] || continue                       # main checkouts are never removed
+  case "$wt" in "$WORKSPACE"/*) ;; *) log "kept (outside ~/workspace): $wt"; continue ;; esac
+  if used_by_open_session "$wt"; then log "kept (open desktop-app session): $wt"; continue; fi
+  dirty=$(git -C "$wt" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
+  if [ "$dirty" -gt 0 ]; then log "kept ($dirty uncommitted changes): $wt"; continue; fi
+
+  branch=$(git -C "$wt" branch --show-current 2>/dev/null)
+  upstream=$(git -C "$wt" rev-parse --abbrev-ref '@{u}' 2>/dev/null || echo "")
+  unpushed="no upstream"
+  [ -n "$upstream" ] && unpushed=$(git -C "$wt" rev-list --count '@{u}..HEAD' 2>/dev/null)
+  default=$(git -C "$wt" rev-parse --abbrev-ref origin/HEAD 2>/dev/null)
+  if [ -z "$default" ]; then  # origin/HEAD isn't set in some clones
+    for b in origin/main origin/master; do
+      git -C "$wt" rev-parse --verify -q "$b" >/dev/null && { default=$b; break; }
+    done
+  fi
+  if [ -n "$default" ] && cherry=$(git -C "$wt" cherry "$default" HEAD 2>/dev/null); then
+    not_in_default=$(printf '%s\n' "$cherry" | grep -c '^+' || true)
+  else
+    not_in_default="unknown (no default branch found)"
+  fi
+  prs="[]"
+  if [ -n "$branch" ]; then
+    prs=$(cd "$wt" && gh pr list --head "$branch" --state all --json number,state,title,mergedAt,closedAt --limit 5 2>/dev/null)
+    echo "$prs" | jq -e . >/dev/null 2>&1 || prs='"gh failed"'
+  fi
+  jq -cn --arg path "$wt" --arg branch "${branch:-detached HEAD}" --arg upstream "${upstream:-none}" \
+    --arg unpushed "$unpushed" --arg default "$default" --arg notInDefault "$not_in_default" \
+    --arg lastCommit "$(git -C "$wt" log -1 --format='%cs %s' 2>/dev/null)" --arg size "$(human "$(kb "$wt")")" \
+    --argjson prs "$prs" \
+    '{path: $path, branch: $branch, upstream: $upstream, commitsNotPushed: $unpushed,
+      defaultBranch: $default, commitsNotInDefaultBranch: $notInDefault, lastCommit: $lastCommit,
+      size: $size, pullRequests: $prs}' >> "$CANDIDATES"
+done < <(cat "$IDLE_WCS")
+
+COUNT=$(wc -l < "$CANDIDATES" | tr -d ' ')
+log "$COUNT idle worktrees with no uncommitted changes and no open desktop-app session"
+
+if [ "$COUNT" -gt 0 ] && [ $USE_CLAUDE -eq 1 ] && command -v claude >/dev/null; then
+  SCHEMA='{"type":"object","properties":{"verdicts":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string"},"remove":{"type":"boolean"},"reason":{"type":"string"}},"required":["path","remove","reason"]}}},"required":["verdicts"]}'
+  PROMPT="You decide which git worktrees on a Mac can be moved to the Trash. Each one below has had no file edits and no commits for $IDLE_DAYS days and has no uncommitted changes. Removing a worktree keeps its branch, so the only real risk is losing commits that exist nowhere else.
+
+Answer remove=true only when you are sure the worktree is unused:
+- every commit is safe: commitsNotPushed is 0, or the work landed in the default branch (commitsNotInDefaultBranch is 0, or a pull request for it is MERGED), and
+- the work is finished or abandoned: its pull request is MERGED or CLOSED, or it has no pull request and nothing that isn't pushed.
+Answer remove=false if anything is unclear, for example an OPEN pull request, commits not pushed with no merged pull request, or 'gh failed'.
+Give a short plain-English reason for each, and return one verdict per worktree with its exact path.
+
+Worktrees (one JSON object per line):
+$(cat "$CANDIDATES")"
+
+  RESULT="$TMP/claude.json"
+  (cd "$TMP" && claude -p "$PROMPT" --model "$CLAUDE_MODEL" --tools "" --output-format json \
+     --json-schema "$SCHEMA" --no-session-persistence) > "$RESULT" 2>>"$LOG"
+  if jq -e '.structured_output.verdicts' "$RESULT" >/dev/null 2>&1; then
+    while IFS=$'\t' read -r remove path reason; do
+      if [ "$remove" = "true" ] && grep -qxF "$path" "$IDLE_WCS"; then
+        trash_path "$path" "Claude: $reason"
+      else
+        log "kept: $path (Claude: $reason)"
+      fi
+    done < <(jq -r '.structured_output.verdicts[] | [(.remove|tostring), .path, .reason] | @tsv' "$RESULT")
+  else
+    alert "The Claude check of old worktrees failed, so none were removed. Details in $LOG"
+    cat "$RESULT" >> "$LOG"
+  fi
+elif [ "$COUNT" -gt 0 ]; then
+  log "Claude check skipped, so no worktree was removed. Candidates:"
+  jq -r '.path' "$CANDIDATES"
+fi
+
+# Worktree pruning: git's records for worktrees that were moved to the Trash.
+if [ $APPLY -eq 1 ]; then
+  for repo in "$WORKSPACE"/*/; do [ -d "$repo/.git" ] && git -C "$repo" worktree prune 2>/dev/null; done
+fi
+
+section "Orphaned worktree copies (their main repo is gone)"
+while IFS= read -r -d '' gf; do
+  gitdir=$(sed -n 's/^gitdir: //p' "$gf")
+  case "$gitdir" in
+    */modules/*) continue ;;                            # a submodule, not a worktree
+    /*) ;;
+    *) gitdir="${gf%/.git}/$gitdir" ;;
+  esac
+  [ -n "$gitdir" ] && [ ! -d "$gitdir" ] && alert "Orphaned worktree copy, check and delete by hand: ${gf%/.git} ($(human "$(kb "${gf%/.git}")"))"
+done < <(find "$WORKSPACE" -maxdepth 4 -name .git -type f -print0 2>/dev/null)
+
+# ---------- things only you can fix ----------
+section "Checks"
+while IFS= read -r -d '' m; do
+  size=$(kb "$m")
+  if [ "$size" -gt "$BROWSER_AI_MODEL_LIMIT_KB" ]; then
+    browser=${m#"$HOME/Library/Application Support/"}; browser=${browser%/OptGuideOnDeviceModel}
+    alert "$browser downloaded its on-device AI model again ($(human "$size")). Turn off On-device AI in its settings (System section)."
+  fi
+done < <(find "$HOME/Library/Application Support" -maxdepth 4 -type d -name OptGuideOnDeviceModel -print0 2>/dev/null)
+
+VM="$HOME/Library/Application Support/Claude/vm_bundles"
+if over "$VM" "$CLAUDE_VM_LIMIT_KB"; then
+  alert "Claude's virtual machine is $(human "$(kb "$VM")"). To free it, quit Claude, then delete $VM"
+fi
+
+SPOTIFY="$HOME/Library/Caches/com.spotify.client"
+LAST_REMINDER=$(cat "$STATE_DIR/spotify-reminded" 2>/dev/null || echo 0)
+if over "$SPOTIFY" "$SPOTIFY_LIMIT_KB" && [ $(( $(date +%s) - LAST_REMINDER )) -gt $((SPOTIFY_REMIND_EVERY_DAYS * 86400)) ]; then
+  alert "Spotify's cache is $(human "$(kb "$SPOTIFY")"). Clear it in Spotify > Settings > Storage."
+  [ $APPLY -eq 1 ] && date +%s > "$STATE_DIR/spotify-reminded"
+fi
+
+# ---------- summary ----------
+FREE_AFTER=$(free_kb)
+section "Summary"
+if [ $APPLY -eq 1 ]; then
+  log "Deleted: $(human "$FREED_KB"). Moved to the Trash: $(human "$TRASHED_KB")."
+  log "Free space: $(human "$FREE_BEFORE") before, $(human "$FREE_AFTER") after."
+else
+  log "Dry run: nothing was changed."
+fi
+if [ -n "$ALERTS" ]; then
+  log "Needs you:"
+  printf '%s' "$ALERTS"
+fi
+
+if [ $APPLY -eq 1 ]; then
+  N=$(printf '%s' "$ALERTS" | grep -c '^- ' || true)
+  MSG="Freed $(human "$FREED_KB"), $(human "$TRASHED_KB") moved to the Trash."
+  [ "$N" -gt 0 ] && MSG="$MSG $N thing(s) need you: see the log."
+  osascript -e "display notification \"$MSG\" with title \"Disk cleanup\"" >/dev/null 2>&1 || true
+fi
