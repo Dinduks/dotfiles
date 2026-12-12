@@ -22,7 +22,7 @@
 #
 # Settings: override any variable in the "settings" section below in
 # ~/.config/disk-cleanup.conf (a bash file), for example:
-#   WORKSPACE="$HOME/code"
+#   WORKSPACE="$HOME/workspace"
 #   KEEP_SIMULATORS="iPhone 17 Pro|iPhone 17 Pro Max"
 #
 # Log: ~/Library/Logs/disk-cleanup/<date>.log
@@ -82,7 +82,7 @@ while [ $# -gt 0 ]; do
 done
 
 # ---------- settings ----------
-WORKSPACE="$HOME/workspace"       # where your projects and git worktrees live
+WORKSPACE=""                      # folder holding your projects and git worktrees; empty = skip them
 IDLE_DAYS=21                      # projects untouched this long lose their packages; worktrees become candidates
 KEEP_SIMULATORS=""                # regex of simulator names to keep, e.g. "iPhone 17 Pro|iPhone 17 Pro Max"; empty = delete none
 UPDATE_DOWNLOAD_DAYS=7
@@ -98,6 +98,11 @@ CONFIG="${DISK_CLEANUP_CONFIG:-$HOME/.config/disk-cleanup.conf}"
 [ -f "$CONFIG" ] && . "$CONFIG"
 
 WORKSPACE="${WORKSPACE%/}"
+WORKSPACE_PROBLEM=""
+if [ -n "$WORKSPACE" ] && { [ ! -d "$WORKSPACE" ] || [ "$WORKSPACE" = "$HOME" ]; }; then
+  WORKSPACE_PROBLEM="WORKSPACE ($WORKSPACE) must be an existing projects folder, not your home folder"
+  WORKSPACE=""
+fi
 SPOTIFY_LIMIT_KB=$((SPOTIFY_LIMIT_MB * 1024))
 BROWSER_AI_MODEL_LIMIT_KB=$((BROWSER_AI_MODEL_LIMIT_MB * 1024))
 CLAUDE_VM_LIMIT_KB=$((CLAUDE_VM_LIMIT_MB * 1024))
@@ -110,11 +115,11 @@ SESSIONS_DIR="$HOME/Library/Application Support/Claude/claude-code-sessions"
 ALLOWED_ROOTS=(
   "$HOME/Library/Caches/"
   "$HOME/.npm/"
-  "$WORKSPACE/"
   "$HOME/Library/Developer/Xcode/"
   "$HOME/.codex/packages/"
   "$HOME/Library/Application Support/BeeperTexts/"
 )
+[ -n "$WORKSPACE" ] && ALLOWED_ROOTS+=("$WORKSPACE/")
 
 # launchd starts jobs with a bare PATH.
 NODE_BIN=$(ls -d "$HOME"/.nvm/versions/node/*/bin 2>/dev/null | sort -V | tail -1)
@@ -315,7 +320,8 @@ BEEPER="$HOME/Library/Application Support/BeeperTexts"
 trash_path "$BEEPER/media/__old" "Beeper's old media folder, which Beeper no longer uses"
 delete_path "$BEEPER/dumps" "Beeper's old log snapshots"
 
-# ---------- projects and worktrees in ~/workspace ----------
+# ---------- projects and worktrees in WORKSPACE ----------
+if [ -n "$WORKSPACE" ]; then
 WCS="$TMP/working-copies"
 : > "$WCS"
 for repo in "$WORKSPACE"/*/; do
@@ -372,7 +378,7 @@ CANDIDATES="$TMP/candidates.jsonl"
 : > "$CANDIDATES"
 while IFS= read -r wt; do
   [ -f "$wt/.git" ] || continue                       # main checkouts are never removed
-  case "$wt" in "$WORKSPACE"/*) ;; *) log "kept (outside ~/workspace): $wt"; continue ;; esac
+  case "$wt" in "$WORKSPACE"/*) ;; *) log "kept (outside $WORKSPACE): $wt"; continue ;; esac
   if used_by_open_session "$wt"; then log "kept (open desktop-app session): $wt"; continue; fi
   dirty=$(git -C "$wt" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
   if [ "$dirty" -gt 0 ]; then log "kept ($dirty uncommitted changes): $wt"; continue; fi
@@ -457,6 +463,12 @@ while IFS= read -r -d '' gf; do
   esac
   [ -n "$gitdir" ] && [ ! -d "$gitdir" ] && alert "Orphaned worktree copy, check and delete by hand: ${gf%/.git} ($(human "$(kb "${gf%/.git}")"))"
 done < <(find "$WORKSPACE" -maxdepth 4 -name .git -type f -print0 2>/dev/null)
+
+else
+  section "Projects and worktrees"
+  if [ -n "$WORKSPACE_PROBLEM" ]; then alert "$WORKSPACE_PROBLEM. Projects and worktrees were skipped."
+  else log "WORKSPACE isn't set, so projects and worktrees are skipped"; fi
+fi
 
 # ---------- things only you can fix ----------
 section "Checks"
