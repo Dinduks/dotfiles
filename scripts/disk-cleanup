@@ -9,23 +9,26 @@
 #
 # What it does:
 # - Deletes rebuildable files: npm/pnpm/Homebrew/Go/CocoaPods/TypeScript caches over a size
-#   limit, app update downloads older than a week, old Xcode build caches and iPhone debug
-#   symbols, simulators you didn't list in KEEP_SIMULATORS, old Codex server versions, and
+#   limit (Go/CocoaPods/TypeScript also when unused for IDLE_DAYS), browser and Copilot
+#   caches over 200 MB, app update downloads older than a week, old Xcode build caches and
+#   iPhone debug symbols, simulators you didn't list in KEEP_SIMULATORS, old Codex server versions, and
 #   packages/build output (node_modules, .next, .nuxt, Rust target, ...) in projects under
 #   WORKSPACE untouched for IDLE_DAYS. Build folders are only deleted if git ignores them.
 # - Moves to the Trash: git worktrees under WORKSPACE untouched for IDLE_DAYS with no
 #   uncommitted changes, which Claude (the `claude` CLI, if installed) confirms are safe:
 #   every commit merged or pushed, PR merged or closed. Worktrees used by an open Claude
-#   desktop-app session are kept. Also Beeper's unused old media folder.
+#   desktop-app session are kept. Also worktree copies whose main repo is gone, once
+#   untouched for IDLE_DAYS, Beeper's unused old media folder, and Claude desktop's
+#   Cowork VM when over CLAUDE_VM_LIMIT_MB and not running (its session data is kept).
 # - Alerts you (log + notification) about what it won't touch: browsers re-downloading
-#   Chrome's on-device AI model, Claude's VM growing, Spotify's cache, orphaned worktrees.
+#   Chrome's on-device AI model, Spotify's cache.
 #
 # Settings: override any variable in the "settings" section below in
 # ~/.config/disk-cleanup.conf (a bash file), for example:
 #   WORKSPACE="$HOME/workspace"
 #   KEEP_SIMULATORS="iPhone 17 Pro|iPhone 17 Pro Max"
 #
-# Log: ~/Library/Logs/disk-cleanup/<date>.log
+# Log: one file per run in ~/Library/Logs/disk-cleanup/ (latest.log is the newest), kept 30 days
 
 set -uo pipefail
 
@@ -91,7 +94,7 @@ CLAUDE_MODEL="sonnet"
 SPOTIFY_LIMIT_MB=500
 SPOTIFY_REMIND_EVERY_DAYS=30
 BROWSER_AI_MODEL_LIMIT_MB=100
-CLAUDE_VM_LIMIT_MB=2048
+CLAUDE_VM_LIMIT_MB=10240
 
 CONFIG="${DISK_CLEANUP_CONFIG:-$HOME/.config/disk-cleanup.conf}"
 # shellcheck source=/dev/null
@@ -118,6 +121,7 @@ ALLOWED_ROOTS=(
   "$HOME/Library/Developer/Xcode/"
   "$HOME/.codex/packages/"
   "$HOME/Library/Application Support/BeeperTexts/"
+  "$HOME/Library/Application Support/Claude/vm_bundles/"
 )
 [ -n "$WORKSPACE" ] && ALLOWED_ROOTS+=("$WORKSPACE/")
 
@@ -126,8 +130,16 @@ NODE_BIN=$(ls -d "$HOME"/.nvm/versions/node/*/bin 2>/dev/null | sort -V | tail -
 export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$HOME/Library/pnpm:${NODE_BIN:+$NODE_BIN:}/usr/bin:/bin:/usr/sbin:/sbin"
 
 mkdir -p "$STATE_DIR" "$LOG_DIR"
-LOG="$LOG_DIR/$(date +%F).log"
-exec > >(tee -a "$LOG") 2>&1
+# One log per run; latest.log always points to the newest. Logs older than 30 days go.
+LOG="$LOG_DIR/$(date +%F_%H-%M-%S).log"
+find "$LOG_DIR" -name '20*.log' -type f -mtime +30 -delete 2>/dev/null
+ln -sf "$(basename "$LOG")" "$LOG_DIR/latest.log"
+if [ -t 1 ]; then
+  exec > >(tee -a "$LOG") 2>&1
+else
+  # Started by launchd: write only to the run's log, so launchd.log keeps just startup errors.
+  exec >>"$LOG" 2>&1
+fi
 
 LOCK="$STATE_DIR/run.pid"
 if [ -f "$LOCK" ] && kill -0 "$(cat "$LOCK")" 2>/dev/null; then
@@ -198,6 +210,9 @@ IDLE_REF="$TMP/idle-ref"
 touch -t "$(date -v-${IDLE_DAYS}d +%Y%m%d%H%M)" "$IDLE_REF"
 IDLE_EPOCH=$(date -v-${IDLE_DAYS}d +%s)
 
+# True when no file in the folder changed in the last IDLE_DAYS.
+unused() { [ -z "$(find "$1" -type f -newer "$IDLE_REF" -print -quit 2>/dev/null)" ]; }
+
 # True when no file was edited and nothing committed in the last IDLE_DAYS.
 is_idle() {
   local dir="$1" hit last
@@ -242,12 +257,40 @@ section "Homebrew"
 command -v brew >/dev/null && shrink "Homebrew downloads and old versions" "$(brew --cache)" brew cleanup --prune=all -s
 
 section "Go, CocoaPods, TypeScript"
+# Cleared when over the limit, or whatever the size when unused for IDLE_DAYS.
 if command -v go >/dev/null; then
   GOCACHE_DIR=$(go env GOCACHE)
-  if over "$GOCACHE_DIR" $((2 * 1048576)); then shrink "Go build cache" "$GOCACHE_DIR" go clean -cache; else log "Go build cache is under 2 GB, left alone"; fi
+  if over "$GOCACHE_DIR" $((2 * 1048576)); then shrink "Go build cache over 2 GB" "$GOCACHE_DIR" go clean -cache
+  elif over "$GOCACHE_DIR" 1024 && unused "$GOCACHE_DIR"; then shrink "Go build cache unused for $IDLE_DAYS days" "$GOCACHE_DIR" go clean -cache
+  elif over "$GOCACHE_DIR" 1024; then log "Go build cache is in use and under 2 GB, left alone"
+  else log "Go build cache is under 1 MB, nothing to free"; fi
 fi
-if over "$HOME/Library/Caches/CocoaPods" 1048576; then delete_path "$HOME/Library/Caches/CocoaPods" "CocoaPods cache over 1 GB"; fi
-if over "$HOME/Library/Caches/typescript" $((500 * 1024)); then delete_path "$HOME/Library/Caches/typescript" "TypeScript cache over 500 MB"; fi
+for entry in "CocoaPods|1024" "typescript|500"; do
+  IFS='|' read -r folder limit_mb <<< "$entry"
+  dir="$HOME/Library/Caches/$folder"
+  if over "$dir" $((limit_mb * 1024)); then delete_path "$dir" "$folder cache over $limit_mb MB"
+  elif over "$dir" 1024 && unused "$dir"; then delete_path "$dir" "$folder cache unused for $IDLE_DAYS days"; fi
+done
+
+section "Browser and tool caches"
+# folder in ~/Library/Caches | process that must not be running | limit in MB
+# Browser caches are left alone while the browser is open, which could glitch it.
+APP_CACHES=(
+  "Firefox|firefox|200"
+  "Microsoft Edge|Microsoft Edge|200"
+  "copilot||200"
+)
+for entry in "${APP_CACHES[@]}"; do
+  IFS='|' read -r folder process limit_mb <<< "$entry"
+  dir="$HOME/Library/Caches/$folder"
+  [ -d "$dir" ] || continue
+  over "$dir" $((limit_mb * 1024)) || continue
+  if [ -n "$process" ] && pgrep -xq "$process"; then
+    log "$folder cache is over $limit_mb MB, but $process is running, so it's left for the next run"
+    continue
+  fi
+  delete_path "$dir" "$folder cache over $limit_mb MB, rebuilt when needed"
+done
 
 # ---------- app update downloads ----------
 # Electron apps save updates in <app>-updater/ or <id>.ShipIt/ in ~/Library/Caches.
@@ -461,7 +504,10 @@ while IFS= read -r -d '' gf; do
     /*) ;;
     *) gitdir="${gf%/.git}/$gitdir" ;;
   esac
-  [ -n "$gitdir" ] && [ ! -d "$gitdir" ] && alert "Orphaned worktree copy, check and delete by hand: ${gf%/.git} ($(human "$(kb "${gf%/.git}")"))"
+  [ -n "$gitdir" ] && [ ! -d "$gitdir" ] || continue
+  copy="${gf%/.git}"
+  if is_idle "$copy"; then trash_path "$copy" "worktree copy whose main repo is gone, untouched for $IDLE_DAYS days"
+  else log "Worktree copy whose main repo is gone, edited recently, kept for now: $copy"; fi
 done < <(find "$WORKSPACE" -maxdepth 4 -name .git -type f -print0 2>/dev/null)
 
 else
@@ -480,9 +526,17 @@ while IFS= read -r -d '' m; do
   fi
 done < <(find "$HOME/Library/Application Support" -maxdepth 4 -type d -name OptGuideOnDeviceModel -print0 2>/dev/null)
 
-VM="$HOME/Library/Application Support/Claude/vm_bundles"
+# Claude desktop's Cowork sandbox. Claude rebuilds it when needed. Its session data file and
+# the two ID files that go with it are kept.
+VM="$HOME/Library/Application Support/Claude/vm_bundles/claudevm.bundle"
 if over "$VM" "$CLAUDE_VM_LIMIT_KB"; then
-  alert "Claude's virtual machine is $(human "$(kb "$VM")"). To free it, quit Claude, then delete $VM"
+  if [ -n "$(lsof +D "$VM" 2>/dev/null | tail -n +2)" ]; then
+    log "Claude's VM is over $CLAUDE_VM_LIMIT_MB MB but running, so it's left for the next run"
+  else
+    while IFS= read -r -d '' f; do
+      trash_path "$f" "Claude's VM over $CLAUDE_VM_LIMIT_MB MB, rebuilt when needed"
+    done < <(find "$VM" -mindepth 1 -maxdepth 1 ! -name sessiondata.img ! -name machineIdentifier ! -name gvisorMacAddress -print0)
+  fi
 fi
 
 SPOTIFY="$HOME/Library/Caches/com.spotify.client"
@@ -509,6 +563,16 @@ fi
 if [ $APPLY -eq 1 ]; then
   N=$(printf '%s' "$ALERTS" | grep -c '^- ' || true)
   MSG="Freed $(human "$FREED_KB"), $(human "$TRASHED_KB") moved to the Trash."
-  [ "$N" -gt 0 ] && MSG="$MSG $N thing(s) need you: see the log."
-  osascript -e "display notification \"$MSG\" with title \"Disk cleanup\"" >/dev/null 2>&1 || true
+  if [ "$N" -gt 0 ]; then
+    MSG="$MSG $N thing(s) need you: $(printf '%s' "$ALERTS" | sed 's/^- //' | paste -sd ';' - | sed 's/;/; /g')"
+  fi
+  if command -v terminal-notifier >/dev/null; then
+    # Clicking the notification opens the log.
+    terminal-notifier -title "Disk cleanup" -message "$MSG" -open "file://$LOG" -group disk-cleanup >/dev/null 2>&1 || true
+  else
+    # Without terminal-notifier (brew install terminal-notifier): not clickable, and macOS
+    # only shows it once Script Editor is allowed to send notifications.
+    MSG=${MSG//\"/\'}
+    osascript -e "display notification \"$MSG\" with title \"Disk cleanup\"" >/dev/null 2>&1 || true
+  fi
 fi
