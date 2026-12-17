@@ -14,6 +14,8 @@
 #   iPhone debug symbols, simulators you didn't list in KEEP_SIMULATORS, old Codex server versions, and
 #   packages/build output (node_modules, .next, .nuxt, Rust target, ...) in projects under
 #   WORKSPACE untouched for IDLE_DAYS. Build folders are only deleted if git ignores them.
+#   Also Docker images no container uses (running or stopped) that were downloaded over
+#   DOCKER_IMAGE_DAYS ago, if Docker is running. Docker volumes (your data) are never touched.
 # - Moves to the Trash: git worktrees under WORKSPACE untouched for IDLE_DAYS with no
 #   uncommitted changes, which Claude (the `claude` CLI, if installed) confirms are safe:
 #   every commit merged or pushed, PR merged or closed. Worktrees used by an open Claude
@@ -98,6 +100,7 @@ CLAUDE_MODEL="sonnet"
 SPOTIFY_LIMIT_MB=500
 BROWSER_AI_MODEL_LIMIT_MB=100
 CLAUDE_VM_LIMIT_MB=10240
+DOCKER_IMAGE_DAYS=30              # unused Docker images downloaded longer ago than this are deleted
 
 CONFIG="${DISK_CLEANUP_CONFIG:-$HOME/.config/disk-cleanup.conf}"
 # shellcheck source=/dev/null
@@ -517,6 +520,26 @@ else
   section "Projects and worktrees"
   if [ -n "$WORKSPACE_PROBLEM" ]; then alert "$WORKSPACE_PROBLEM. Projects and worktrees were skipped."
   else log "WORKSPACE isn't set, so projects and worktrees are skipped"; fi
+fi
+
+# ---------- Docker images ----------
+# Docker records when an image was downloaded (LastTagTime). Images any container uses,
+# running or stopped, are kept, and so are images with no download time.
+if command -v docker >/dev/null && docker info >/dev/null 2>&1; then
+  section "Docker images"
+  DOCKER_CUTOFF=$(date -v-${DOCKER_IMAGE_DAYS}d +%s)
+  USED_IMAGES=$(docker ps -aq | xargs docker inspect --format '{{.Image}}' 2>/dev/null)
+  while IFS=$'\t' read -r id name tagged bytes; do
+    case "$USED_IMAGES" in *"$id"*) continue ;; esac
+    case "$tagged" in 0001-*|"") continue ;; esac
+    tagged="${tagged/T/ }"
+    t=$(date -j -u -f '%Y-%m-%d %H:%M:%S' "${tagged:0:19}" +%s 2>/dev/null) || continue
+    [ "$t" -lt "$DOCKER_CUTOFF" ] || continue
+    size=$((bytes / 1024))
+    log "$(verb deleted delete) $(human "$size"): Docker image $name (unused, downloaded ${tagged:0:10})"
+    if [ $APPLY -eq 1 ]; then docker rmi "$id" >/dev/null && FREED_KB=$((FREED_KB + size)); fi
+  done < <(docker images -q --no-trunc | sort -u | xargs docker image inspect \
+             --format '{{.Id}}{{"\t"}}{{if .RepoTags}}{{index .RepoTags 0}}{{else}}<none>{{end}}{{"\t"}}{{.Metadata.LastTagTime}}{{"\t"}}{{.Size}}' 2>/dev/null)
 fi
 
 # ---------- things only you can fix ----------
